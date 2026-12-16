@@ -528,3 +528,4 @@ ipython_config.py
 # celery beat schedule file
 celerybeat-schedule
 .aider*
+commits.yaml
