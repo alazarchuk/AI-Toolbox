@@ -53,6 +53,7 @@ class Config:
     github_token: str | None = None
     github_organizations: list[str] = field(default_factory=list)
     timeout: int = 600
+    think: bool = False
     save_commits_path: str | None = None
     resume_from_path: str | None = None
 
@@ -96,11 +97,24 @@ class Config:
         save_commits_path = os.getenv("SAVE_COMMITS")
         resume_from_path = os.getenv("RESUME_FROM")
 
+        timeout_str = os.getenv("OLLAMA_TIMEOUT")
+        timeout = 600
+        if timeout_str:
+            try:
+                timeout = int(timeout_str)
+            except ValueError as err:
+                raise ValueError("OLLAMA_TIMEOUT must be an integer.") from err
+
+        think_str = os.getenv("OLLAMA_THINK", "").strip().lower()
+        think = think_str in {"1", "true", "yes", "on"}
+
         return cls(
             ollama_host=ollama_host.rstrip("/"),
             ollama_model=ollama_model,
             github_token=github_token,
             github_organizations=github_organizations,
+            timeout=timeout,
+            think=think,
             save_commits_path=save_commits_path,
             resume_from_path=resume_from_path,
         )
@@ -131,10 +145,29 @@ def get_previous_month_date_range(
 class OllamaClient:
     """Client for interacting with the Ollama chat API."""
 
-    def __init__(self, host: str, model: str, timeout: int = 600):
+    ERROR_PREFIXES = (
+        "Error connecting to Ollama:",
+        "Error: Unexpected response format from Ollama.",
+        "An unexpected error occurred:",
+    )
+
+    def __init__(
+        self,
+        host: str,
+        model: str,
+        timeout: int = 600,
+        think: bool = False,
+    ):
         self.host = host.rstrip("/")
         self.model = model
         self.timeout = timeout
+        self.think = think
+        self._supports_think = True
+
+    @classmethod
+    def is_error_response(cls, text: str) -> bool:
+        """Returns True if text represents a client-generated error message."""
+        return text.startswith(cls.ERROR_PREFIXES)
 
     def generate(self, messages: list[dict[str, str]], temperature: float = 0.0) -> str:
         """
@@ -148,7 +181,7 @@ class OllamaClient:
             str: The generated text content from the model, or an error message.
         """
         api_url = f"{self.host}/api/chat"
-        payload = {
+        payload: dict[str, object] = {
             "model": self.model,
             "messages": messages,
             "stream": False,
@@ -156,8 +189,21 @@ class OllamaClient:
                 "temperature": temperature,
             },
         }
+        if self._supports_think:
+            payload["think"] = self.think
         try:
             response = requests.post(api_url, json=payload, timeout=self.timeout)
+            if (
+                response.status_code == 400
+                and self._supports_think
+                and "think" in response.text.lower()
+            ):
+                # Fall back for models or Ollama versions that reject the 'think' option.
+                self._supports_think = False
+                retry_payload = {k: v for k, v in payload.items() if k != "think"}
+                response = requests.post(
+                    api_url, json=retry_payload, timeout=self.timeout
+                )
             response.raise_for_status()  # Raise an exception for bad status codes (4xx or 5xx)
             response_data = response.json()
             return response_data["message"]["content"]
@@ -551,6 +597,7 @@ class MonthlyReportGenerator:
             host=config.ollama_host,
             model=config.ollama_model,
             timeout=config.timeout,
+            think=config.think,
         )
         self.save_commits_path = config.save_commits_path
         self.resume_from_path = config.resume_from_path
@@ -587,6 +634,13 @@ class MonthlyReportGenerator:
             end_date=date_end,
             author=author_filter,
         )
+
+    @staticmethod
+    def _translate_if_valid(text: str, translator) -> str:
+        """Translates text unless it represents an upstream Ollama error."""
+        if OllamaClient.is_error_response(text):
+            return "Translation skipped due to summary generation error."
+        return translator(text)
 
     def generate_reports(
         self,
@@ -648,7 +702,9 @@ class MonthlyReportGenerator:
         reports: list[RepoReport] = []
         for repo, commits in commits_per_repo.items():
             summary = self.ollama_client.summarize_commits(commits)
-            translated_summary = self.ollama_client.translate_to_ukrainian(summary)
+            translated_summary = self._translate_if_valid(
+                summary, self.ollama_client.translate_to_ukrainian
+            )
             reports.append(
                 RepoReport(
                     repo_name=repo,
@@ -710,7 +766,9 @@ class MonthlyReportGenerator:
 
         summaries = [f"{report.repo_name}: {report.summary}" for report in reports]
         english_summary = self.ollama_client.summarize_overall(summaries)
-        ukrainian_summary = self.ollama_client.translate_overall_to_ukrainian(english_summary)
+        ukrainian_summary = self._translate_if_valid(
+            english_summary, self.ollama_client.translate_overall_to_ukrainian
+        )
 
         return FinalReport(
             english_summary=english_summary,
